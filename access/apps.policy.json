@@ -1,0 +1,100 @@
+{
+  "version": 1,
+  "description": "Intended Cloudflare Access application settings for the ChittyOS MCP surface. Reconciled by scripts/access-reconcile.mjs (dry-run by default; --apply is the operator's step). Only the 'enforced' tier is ever written; the 'proposed' tier is report-only.",
+  "canon": {
+    "spec": "chittyfoundation/chittycanon specs/MCP_SURFACE_LAYER_MODEL.md",
+    "proposal": "chittyfoundation/chittycanon#118",
+    "rule": "R7",
+    "summary": "Access is human-only at the edge. Machine callers reach MCP services through service bindings via ChittyConnect, not through Access service tokens, IP allows or open policies. MCP apps must not use browser-only settings such as the binding cookie."
+  },
+  "snapshot": {
+    "read_on": "2026-12-13",
+    "note": "Findings below were recorded from a read of the live dashboard on this date (names, domains and policy names only). The reconcile tool re-reads live state on every run."
+  },
+  "enforced": [
+    {
+      "id": "chode",
+      "match": { "name": "Chode", "domain": "chode.chitty.cc" },
+      "settings": { "enable_binding_cookie": false },
+      "rationale": "R7: the binding cookie is a browser-session control; MCP clients are not browsers. Observed true on 2026-12-13."
+    },
+    {
+      "id": "chittyagents",
+      "match": { "name": "ChittyAgents", "domain": "agent.chitty.cc/mcp" },
+      "settings": { "enable_binding_cookie": false },
+      "rationale": "R7: the binding cookie is a browser-session control; MCP clients are not browsers. Observed true on 2026-12-13."
+    },
+    {
+      "id": "imessage",
+      "match": { "name": "imessage", "type": "mcp" },
+      "settings": { "enable_binding_cookie": false },
+      "rationale": "R7: the binding cookie is a browser-session control; MCP clients are not browsers. Observed true on 2026-12-13. The app shows no domain, so it is matched by name and type."
+    },
+    {
+      "id": "chittymcp",
+      "match": { "name": "ChittyMCP", "domain": "mcp.chitty.cc" },
+      "settings": { "enable_binding_cookie": false },
+      "rationale": "R7: the binding cookie is a browser-session control; MCP clients are not browsers. Already false on 2026-12-13; enforced to prevent regression."
+    }
+  ],
+  "proposed": [
+    {
+      "id": "chittyagent-market-everyone",
+      "match": { "name": "ChittyAgent Market", "type": "mcp" },
+      "finding": "Policy \"Everyone\" (allow) is attached.",
+      "observe": [{ "policy": "Everyone" }],
+      "proposal": "Replace the \"Everyone\" policy with the human-only owner policy.",
+      "options": ["replace-with-human-only", "keep-as-recorded-exception"],
+      "decision": "pending",
+      "rationale": "R7: Access is human-only at the edge; an Everyone allow admits any caller."
+    },
+    {
+      "id": "chittymarket-service-token",
+      "match": { "name": "ChittyMarket", "type": "mcp" },
+      "finding": "Policies \"Allow ChittyCorp\" and \"Allow Existing\" each include any_valid_service_token.",
+      "observe": [
+        { "policy": "Allow ChittyCorp", "include": "any_valid_service_token" },
+        { "policy": "Allow Existing", "include": "any_valid_service_token" }
+      ],
+      "proposal": "Remove the any_valid_service_token include from both policies.",
+      "options": ["remove-service-token-includes", "keep-as-recorded-exception"],
+      "decision": "pending",
+      "rationale": "R7: machine callers use service bindings via ChittyConnect, not Access service tokens."
+    },
+    {
+      "id": "chittyidentity-agents",
+      "match": { "name": "ChittyIdentity Agents", "domain": "mcp.ch1tty.com" },
+      "finding": "Policies \"ServiceToken\" (any_valid_service_token) and \"Allow VM IP\" are attached, and no matching MCP portal object existed on 2026-12-13.",
+      "observe": [
+        { "policy": "ServiceToken", "include": "any_valid_service_token" },
+        { "policy": "Allow VM IP" }
+      ],
+      "proposal": "Either keep the app as a recorded exception to R7, or remove the app.",
+      "options": ["keep-as-recorded-exception", "remove-app"],
+      "decision": "pending",
+      "rationale": "R7: service-token and IP allows are machine paths at the edge; an Access app with no portal object behind it serves no MCP surface."
+    },
+    {
+      "id": "chittyos-mcp-vm-ip",
+      "match": { "name": "ChittyOS MCP VM", "domain": "vm.ch1tty.com" },
+      "finding": "Policy \"Allow VM IP\" is attached beside \"Human · Owner\".",
+      "observe": [{ "policy": "Allow VM IP" }],
+      "proposal": "Either keep the IP allow as a recorded exception to R7, or remove it.",
+      "options": ["keep-as-recorded-exception", "remove-ip-policy"],
+      "decision": "pending",
+      "rationale": "R7: an IP allow is a machine path at the edge."
+    },
+    {
+      "id": "chittyconnect-secrets-portal-service-token",
+      "match": { "name": "ChittyConnect Secrets Portal", "domain": "connect.chitty.cc/secrets-portal" },
+      "finding": "Service-token policy \"Service token: ChittyOS MCP Admin Portal (secrets-portal write)\" with decision non_identity is attached. Its counterpart on mcp.chitty.cc was removed on 2026-11-24.",
+      "observe": [
+        { "policy": "Service token: ChittyOS MCP Admin Portal (secrets-portal write)", "decision": "non_identity" }
+      ],
+      "proposal": "Either keep the service-token policy as a recorded exception to R7, or remove it.",
+      "options": ["keep-as-recorded-exception", "remove-policy"],
+      "decision": "pending",
+      "rationale": "R7: machine callers use service bindings via ChittyConnect, not Access service tokens."
+    }
+  ]
+}
