@@ -13,8 +13,18 @@
  *                    and adding an enforced entry the tool knows how to apply,
  *                    through review.
  *
- * Default is a dry run: it prints the plan and exits 1 if enforced drift exists,
- * so it can gate CI later. `--apply` is the operator's step.
+ * Default is a dry run: it prints the plan and exits 1 if enforced drift exists
+ * or a setting's live value is unknown (field absent), so it can gate CI later.
+ * `--apply` is the operator's step. It has not been run against the live API.
+ *
+ * The only write is PUT /accounts/{id}/access/apps/{app_id}, which is treated as
+ * a full replace. Before the first write the tool refuses (writes nothing for any
+ * item) when any drifted app has an attached policy that is not reusable, or
+ * whose reusability cannot be determined: an app-scoped policy dropped from the
+ * body of a full replace is deleted. It also refuses app types `mcp` and
+ * `mcp_portal` unless --allow-undocumented-types is given: their PUT schemas do
+ * not list enable_binding_cookie. After each PUT it compares the response with
+ * the pre-write read on the fields in PRESERVED_FIELDS.
  *
  * Credentials: CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID from the
  * environment. Obtain the token from ChittyConnect / ChittySecrets per the
@@ -22,8 +32,10 @@
  * the tool fails closed if either is missing.
  * Dry run needs Access: Apps and Policies Read; --apply also needs Edit.
  *
- * Exit codes: 0 in sync (or apply succeeded), 1 drift found in dry run,
- *             2 refused or failed (bad config, missing env, unresolved match, API error).
+ * Exit codes: 0 in sync (or apply succeeded), 1 drift or unknown found in dry run,
+ *             2 refused or failed (bad config, missing or malformed env, unresolved
+ *             match, non-reusable policy, undocumented type without the flag,
+ *             unknown value on --apply, post-write mismatch, API error).
  *
  * Node stdlib + global fetch only. No dependencies.
  */
@@ -43,6 +55,24 @@ export const ENFORCEABLE_SETTINGS = Object.freeze({ enable_binding_cookie: false
 
 /** Fields the Access API returns but does not accept on update. */
 const READ_ONLY_FIELDS = ['id', 'uid', 'aud', 'created_at', 'updated_at'];
+
+/** App types whose PUT schema does not list enable_binding_cookie (only self_hosted does). */
+export const UNDOCUMENTED_TYPES = Object.freeze(['mcp', 'mcp_portal']);
+
+/** Fields a PUT must leave unchanged; compared between the pre-write read and the response. */
+export const PRESERVED_FIELDS = Object.freeze([
+  'policies',
+  'domain',
+  'self_hosted_domains',
+  'destinations',
+  'session_duration',
+  'allowed_idps',
+  'cors_headers',
+  'type',
+  'name',
+]);
+
+const ACCOUNT_ID_RE = /^[0-9a-f]{32}$/;
 
 const MATCH_KEYS = ['name', 'domain', 'type'];
 const OBSERVE_KEYS = ['policy', 'include', 'decision'];
@@ -226,12 +256,17 @@ export function buildPlan(policy, apps, policiesById = {}) {
     const r = resolveMatch(item.match, apps);
     if (r.status !== 'ok') return { item, status: r.status, count: r.count };
     const changes = [];
+    const unknown = [];
     for (const [key, intended] of Object.entries(item.settings)) {
-      // An absent field reads as the API default, which is false for the binding cookie.
-      const current = r.app[key] ?? false;
-      if (current !== intended) changes.push({ key, current, intended });
+      // An absent field is unknown, never assumed to be the default.
+      if (!Object.hasOwn(r.app, key) || r.app[key] === undefined || r.app[key] === null) {
+        unknown.push(key);
+        continue;
+      }
+      if (r.app[key] !== intended) changes.push({ key, current: r.app[key], intended });
     }
-    return { item, status: changes.length ? 'drift' : 'in_sync', app: r.app, changes };
+    const status = unknown.length ? 'unknown' : changes.length ? 'drift' : 'in_sync';
+    return { item, status, app: r.app, changes, unknown };
   });
 
   const proposed = policy.proposed.map((item) => {
@@ -244,7 +279,8 @@ export function buildPlan(policy, apps, policiesById = {}) {
 
   const unresolved = enforced.filter((e) => e.status === 'missing' || e.status === 'ambiguous');
   const drift = enforced.filter((e) => e.status === 'drift');
-  return { enforced, proposed, unresolved, drift };
+  const unknown = enforced.filter((e) => e.status === 'unknown');
+  return { enforced, proposed, unresolved, drift, unknown };
 }
 
 function unresolvedText(e) {
@@ -262,7 +298,13 @@ export function formatPlan(plan, { apply = false } = {}) {
     else if (e.status === 'drift') {
       lines.push(`${head}: DRIFT`);
       for (const c of e.changes) lines.push(`      ${c.key}: ${JSON.stringify(c.current)} -> ${JSON.stringify(c.intended)}`);
+    } else if (e.status === 'unknown') {
+      lines.push(`${head}: UNKNOWN`);
+      for (const k of e.unknown) lines.push(`      ${k}: not returned by the API (live value unknown)`);
     } else lines.push(`${head}: ${unresolvedText(e)}`);
+    if ((e.status === 'drift' || e.status === 'unknown') && UNDOCUMENTED_TYPES.includes(e.app.type)) {
+      lines.push(`      note: type "${e.app.type}" PUT schema does not list enable_binding_cookie; --apply needs --allow-undocumented-types`);
+    }
   }
   lines.push('');
   lines.push('PROPOSED (report only; never applied):');
@@ -283,7 +325,7 @@ export function formatPlan(plan, { apply = false } = {}) {
   }
   lines.push('');
   lines.push(
-    `Summary: ${plan.drift.length} enforced drift, ${plan.unresolved.length} unresolved, ` +
+    `Summary: ${plan.drift.length} enforced drift, ${plan.unknown.length} unknown, ${plan.unresolved.length} unresolved, ` +
       `${plan.proposed.filter((p) => p.item.decision === 'pending').length} proposed pending decision.`,
   );
   return lines.join('\n');
@@ -304,63 +346,190 @@ export function toUpdateBody(app) {
   return body;
 }
 
+/** An apply failure. `written` lists item ids whose PUT returned success. */
+export class ApplyError extends Error {
+  constructor(message, written = [], uncertain = null) {
+    super(message);
+    this.name = 'ApplyError';
+    this.written = written;
+    this.uncertain = uncertain;
+  }
+}
+
+function policyId(p) {
+  return typeof p === 'string' ? p : p?.id;
+}
+
+/**
+ * Checks that every policy attached to `app` is reusable. Uses the app's own
+ * `policies` array when every entry carries a boolean `reusable`; otherwise
+ * reads GET /access/apps/{id}/policies. Returns a reason string when the app
+ * must be refused, or null when every attached policy is known to be reusable.
+ */
+export async function nonReusableReason(client, app) {
+  const attached = Array.isArray(app.policies) ? app.policies : null;
+  if (attached && attached.every((p) => p && typeof p === 'object' && typeof p.reusable === 'boolean')) {
+    const bad = attached.filter((p) => p.reusable !== true).map(policyId);
+    return bad.length ? `attached policy not reusable (app-scoped): ${bad.join(', ')}` : null;
+  }
+  const json = await client.request('GET', `/access/apps/${app.id}/policies?per_page=1000`);
+  const listed = Array.isArray(json.result) ? json.result : null;
+  if (!listed || (typeof json.result_info?.total_pages === 'number' && json.result_info.total_pages > 1)) {
+    return 'reusability of attached policies could not be determined';
+  }
+  const byId = new Map(listed.map((p) => [policyId(p), p]));
+  const ids = new Set([...(attached || []).map(policyId), ...byId.keys()]);
+  const undetermined = [];
+  const bad = [];
+  for (const id of ids) {
+    const p = byId.get(id);
+    if (!id || !p || typeof p.reusable !== 'boolean') undetermined.push(id || '(no id)');
+    else if (p.reusable !== true) bad.push(id);
+  }
+  if (bad.length) return `attached policy not reusable (app-scoped): ${bad.join(', ')}`;
+  if (undetermined.length) return `reusability of attached policies could not be determined: ${undetermined.join(', ')}`;
+  return null;
+}
+
+function canonical(v) {
+  if (Array.isArray(v)) return `[${v.map(canonical).join(',')}]`;
+  if (v && typeof v === 'object') {
+    return `{${Object.keys(v)
+      .sort()
+      .filter((k) => v[k] !== undefined)
+      .map((k) => `${JSON.stringify(k)}:${canonical(v[k])}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(v ?? null);
+}
+
+function policyRefs(policies) {
+  if (!Array.isArray(policies)) return policies;
+  return policies
+    .map((p) => ({ id: policyId(p), precedence: typeof p === 'object' ? p?.precedence : undefined }))
+    .sort((a, b) => String(a.id).localeCompare(String(b.id)));
+}
+
+/** Field names (never values) that differ between the pre-write read and the PUT response. */
+export function changedFields(before, after) {
+  return PRESERVED_FIELDS.filter((f) => {
+    const a = f === 'policies' ? policyRefs(before?.[f]) : before?.[f];
+    const b = f === 'policies' ? policyRefs(after?.[f]) : after?.[f];
+    return canonical(a) !== canonical(b);
+  });
+}
+
 /**
  * Writes enforced drift only. Refuses before any write if anything enforced is
- * unresolved. Re-reads each app first, re-checks its match, and changes only the
- * enforceable keys on the re-read object.
+ * unresolved or unknown. Then, for every drifted item and before the first
+ * write, re-reads the app, re-checks its match, its type and the reusability of
+ * its attached policies; any refusal stops the run with nothing written. Only
+ * then writes, changing only the enforceable keys on the re-read object, and
+ * compares each PUT response with the re-read on PRESERVED_FIELDS.
  */
-export async function applyPlan(client, plan, log = () => {}) {
+export async function applyPlan(client, plan, log = () => {}, { allowUndocumentedTypes = false } = {}) {
   if (plan.unresolved.length) {
-    throw new Error(`refusing to apply: ${plan.unresolved.map((e) => e.item.id).join(', ')} unresolved`);
+    throw new ApplyError(`refusing to apply: ${plan.unresolved.map((e) => e.item.id).join(', ')} unresolved`);
   }
-  const results = [];
+  if (plan.unknown?.length) {
+    throw new ApplyError(
+      `refusing to apply: live value unknown for ${plan.unknown.map((e) => `[${e.item.id}] app ${JSON.stringify(e.app.name)}`).join(', ')}`,
+    );
+  }
+
+  // Preflight: every check for every drifted item, before the first write.
+  const prepared = [];
+  const refusals = [];
   for (const e of plan.drift) {
+    const label = `[${e.item.id}] app ${JSON.stringify(e.app.name)}`;
     const fresh = (await client.request('GET', `/access/apps/${e.app.id}`)).result;
-    if (!matchesApp(e.item.match, fresh)) {
-      throw new Error(`refusing to apply [${e.item.id}]: app changed since the plan was read`);
+    if (!fresh || !matchesApp(e.item.match, fresh)) {
+      refusals.push(`${label}: app changed since the plan was read`);
+      continue;
+    }
+    if (UNDOCUMENTED_TYPES.includes(fresh.type) && !allowUndocumentedTypes) {
+      refusals.push(`${label}: type "${fresh.type}" PUT schema does not list enable_binding_cookie; pass --allow-undocumented-types to write it`);
+      continue;
+    }
+    const keys = Object.keys(e.item.settings);
+    const unknown = keys.filter((k) => fresh[k] === undefined || fresh[k] === null);
+    if (unknown.length) {
+      refusals.push(`${label}: live value unknown on re-read for ${unknown.join(', ')}`);
+      continue;
+    }
+    const reason = await nonReusableReason(client, fresh);
+    if (reason) {
+      refusals.push(`${label}: ${reason}; a full-replace PUT could delete it`);
+      continue;
     }
     const body = toUpdateBody(fresh);
     let changed = false;
-    for (const key of Object.keys(e.item.settings)) {
-      const intended = ENFORCEABLE_SETTINGS[key];
-      if ((fresh[key] ?? false) !== intended) {
-        body[key] = intended;
+    for (const key of keys) {
+      if (fresh[key] !== ENFORCEABLE_SETTINGS[key]) {
+        body[key] = ENFORCEABLE_SETTINGS[key];
         changed = true;
       }
     }
-    if (!changed) {
-      log(`  [${e.item.id}] already in sync on re-read; no write`);
-      results.push({ id: e.item.id, written: false });
-      continue;
-    }
-    const json = await client.request('PUT', `/access/apps/${fresh.id}`, body);
-    for (const key of Object.keys(e.item.settings)) {
-      if ((json.result?.[key] ?? false) !== ENFORCEABLE_SETTINGS[key]) {
-        throw new Error(`[${e.item.id}] update returned ${key}=${JSON.stringify(json.result?.[key])}`);
+    prepared.push({ e, label, fresh, body, changed });
+  }
+  if (refusals.length) {
+    throw new ApplyError(`refusing to apply; nothing written:\n  ${refusals.join('\n  ')}`);
+  }
+
+  const results = [];
+  const written = [];
+  let inFlight = null;
+  try {
+    for (const { e, label, fresh, body, changed } of prepared) {
+      if (!changed) {
+        log(`  [${e.item.id}] already in sync on re-read; no write`);
+        results.push({ id: e.item.id, written: false });
+        continue;
       }
+      inFlight = e.item.id;
+      const json = await client.request('PUT', `/access/apps/${fresh.id}`, body);
+      inFlight = null;
+      written.push(e.item.id);
+      const result = json.result;
+      const wrong = Object.keys(e.item.settings).filter((k) => result?.[k] !== ENFORCEABLE_SETTINGS[k]);
+      const differs = changedFields(fresh, result);
+      if (wrong.length || differs.length) {
+        const parts = [];
+        if (wrong.length) parts.push(`not set as intended: ${wrong.join(', ')}`);
+        if (differs.length) parts.push(`differs from the pre-write read on: ${differs.join(', ')}`);
+        throw new ApplyError(`${label}: PUT response ${parts.join('; ')}`, written);
+      }
+      log(`  [${e.item.id}] updated`);
+      results.push({ id: e.item.id, written: true });
     }
-    log(`  [${e.item.id}] updated`);
-    results.push({ id: e.item.id, written: true });
+  } catch (err) {
+    if (err instanceof ApplyError) throw err;
+    throw new ApplyError(err.message, written, inFlight);
   }
   return results;
 }
 
 // ------------------------------------------------------------------- main ----
 
-const USAGE = `Usage: node scripts/access-reconcile.mjs [--apply] [--config <path>]
+const USAGE = `Usage: node scripts/access-reconcile.mjs [--apply [--allow-undocumented-types]] [--config <path>]
 
-  (default)  dry run: print plan, exit 1 on enforced drift
+  (default)  dry run: print plan, exit 1 on enforced drift or unknown value
   --apply    write enforced drift (enable_binding_cookie only); operator step
+  --allow-undocumented-types
+             with --apply, also write apps of type mcp / mcp_portal, whose PUT
+             schema does not list enable_binding_cookie. Test on one app first.
   --config   config path (default access/apps.policy.json)
 
 Env: CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID (from ChittyConnect / ChittySecrets).`;
 
 export async function main({ argv = process.argv.slice(2), env = process.env, fetchImpl = globalThis.fetch, out = console.log, err = console.error } = {}) {
   let apply = false;
+  let allowUndocumentedTypes = false;
   let configPath = DEFAULT_CONFIG;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--apply') apply = true;
+    else if (a === '--allow-undocumented-types') allowUndocumentedTypes = true;
     else if (a === '--config') configPath = argv[++i];
     else if (a === '--help' || a === '-h') {
       out(USAGE);
@@ -390,8 +559,12 @@ export async function main({ argv = process.argv.slice(2), env = process.env, fe
 
   const token = env.CLOUDFLARE_API_TOKEN;
   const accountId = env.CLOUDFLARE_ACCOUNT_ID;
-  if (!token || !accountId) {
+  if (typeof token !== 'string' || !token.trim() || typeof accountId !== 'string' || !accountId.trim()) {
     err('CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID must be set (obtain via ChittyConnect / ChittySecrets). Refusing to run.');
+    return 2;
+  }
+  if (!ACCOUNT_ID_RE.test(accountId)) {
+    err('CLOUDFLARE_ACCOUNT_ID must be 32 lowercase hex characters. Refusing to run.');
     return 2;
   }
   if (typeof fetchImpl !== 'function') {
@@ -414,16 +587,20 @@ export async function main({ argv = process.argv.slice(2), env = process.env, fe
       err('\nRefusing: enforced items must each match exactly one app. Fix the config or the dashboard first.');
       return 2;
     }
-    if (!apply) return plan.drift.length ? 1 : 0;
-    if (!plan.drift.length) {
+    if (!apply) return plan.drift.length || plan.unknown.length ? 1 : 0;
+    if (!plan.drift.length && !plan.unknown.length) {
       out('\nNothing to apply.');
       return 0;
     }
     out('\nApplying enforced changes:');
-    await applyPlan(client, plan, out);
+    await applyPlan(client, plan, out, { allowUndocumentedTypes });
     return 0;
   } catch (e) {
     err(`\n${e.message}`);
+    if (e instanceof ApplyError) {
+      err(e.written.length ? `Written before the failure: ${e.written.join(', ')}` : 'Nothing was written.');
+      if (e.uncertain) err(`[${e.uncertain}] may or may not have been written; run a dry run to see live state.`);
+    }
     return 2;
   }
 }

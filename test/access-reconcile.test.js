@@ -6,7 +6,6 @@ import {
   validatePolicy,
   resolveMatch,
   buildPlan,
-  toUpdateBody,
   applyPlan,
   createClient,
   listApps,
@@ -19,7 +18,7 @@ const ENV = { CLOUDFLARE_API_TOKEN: TOKEN, CLOUDFLARE_ACCOUNT_ID: ACCOUNT };
 
 /** Live state shaped like the 2026-12-13 snapshot. */
 function liveApps() {
-  const owner = { id: 'pol-owner', name: 'Human · Owner', decision: 'allow', include: [{ email: { email: 'x' } }], precedence: 1 };
+  const owner = { id: 'pol-owner', name: 'Human · Owner', decision: 'allow', include: [{ email: { email: 'x' } }], precedence: 1, reusable: true };
   return [
     { id: 'app-chode', name: 'Chode', type: 'mcp_portal', domain: 'chode.chitty.cc', enable_binding_cookie: true, session_duration: '24h', policies: [owner] },
     { id: 'app-agents', name: 'ChittyAgents', type: 'self_hosted', domain: 'agent.chitty.cc/mcp', self_hosted_domains: ['agent.chitty.cc/mcp'], enable_binding_cookie: true, policies: [owner] },
@@ -57,11 +56,18 @@ function liveApps() {
   ];
 }
 
-/** A minimal fake of the Access apps API that records every call. */
-function fakeCloudflare(apps = liveApps(), { perPage } = {}) {
+/**
+ * A minimal fake of the Access apps API that records every call. PUT replaces
+ * the stored app with the body (plus id), as the real endpoint is treated.
+ * Options: perPage; appPolicies (app id -> GET .../policies result, default the
+ * app's own policies); onPut(id, stored) to alter the stored/returned app;
+ * failPut (set of app ids whose PUT returns 500); failList (list returns 403).
+ */
+function fakeCloudflare(apps = liveApps(), { perPage, appPolicies = {}, onPut, failPut = new Set(), failList = false } = {}) {
   const store = new Map(apps.map((a) => [a.id, structuredClone(a)]));
   const calls = [];
   const ok = (result, extra = {}) => ({ ok: true, status: 200, json: async () => ({ success: true, errors: [], result, ...extra }) });
+  const fail = (status, message) => ({ ok: false, status, json: async () => ({ success: false, errors: [{ code: status, message }] }) });
   const fetchImpl = async (url, init = {}) => {
     const method = init.method || 'GET';
     const u = new URL(url);
@@ -71,17 +77,24 @@ function fakeCloudflare(apps = liveApps(), { perPage } = {}) {
     assert.ok(u.pathname.startsWith(prefix), `unexpected path ${u.pathname}`);
     const rest = u.pathname.slice(prefix.length);
     if (method === 'GET' && rest === '') {
+      if (failList) return fail(403, 'Authentication error');
       const page = Number(u.searchParams.get('page'));
       const size = perPage || Number(u.searchParams.get('per_page'));
       const all = [...store.values()];
       const total_pages = Math.max(1, Math.ceil(all.length / size));
       return ok(all.slice((page - 1) * size, page * size), { result_info: { page, per_page: size, total_pages, total_count: all.length } });
     }
+    const polMatch = rest.match(/^\/([^/]+)\/policies$/);
+    if (method === 'GET' && polMatch && store.has(polMatch[1])) {
+      const pid = polMatch[1];
+      return ok(structuredClone(appPolicies[pid] ?? store.get(pid).policies ?? []), { result_info: { page: 1, total_pages: 1 } });
+    }
     const id = rest.replace(/^\//, '');
     if (method === 'GET' && store.has(id)) return ok(structuredClone(store.get(id)));
     if (method === 'PUT' && store.has(id)) {
-      const body = JSON.parse(init.body);
-      const next = { ...store.get(id), ...body, id };
+      if (failPut.has(id)) return fail(500, 'internal error');
+      const next = { ...JSON.parse(init.body), id };
+      if (onPut) onPut(id, next);
       store.set(id, next);
       return ok(structuredClone(next));
     }
@@ -204,43 +217,196 @@ describe('main (dry run)', () => {
   it('never prints the token or the account id', async () => {
     const cf = fakeCloudflare();
     const out = capture();
-    await main({ argv: ['--apply'], env: ENV, fetchImpl: cf.fetchImpl, out: out.log, err: out.log });
+    await main({ argv: ['--apply', '--allow-undocumented-types'], env: ENV, fetchImpl: cf.fetchImpl, out: out.log, err: out.log });
     assert.ok(!out.text().includes(TOKEN));
     assert.ok(!out.text().includes(ACCOUNT));
+  });
+
+  it('reports a missing enable_binding_cookie as unknown and exits 1, never in sync', async () => {
+    const apps = liveApps().map((a) => ({ ...a, enable_binding_cookie: false }));
+    delete apps.find((a) => a.id === 'app-agents').enable_binding_cookie;
+    const cf = fakeCloudflare(apps);
+    const out = capture();
+    const code = await main({ argv: [], env: ENV, fetchImpl: cf.fetchImpl, out: out.log, err: out.log });
+    assert.equal(code, 1);
+    assert.match(out.text(), /\[chittyagents\].*: UNKNOWN/);
+    assert.doesNotMatch(out.text(), /\[chittyagents\].*in sync/);
+    assert.equal(cf.writes().length, 0);
+  });
+
+  it('notes undocumented types in the dry run without refusing it', async () => {
+    const cf = fakeCloudflare();
+    const out = capture();
+    assert.equal(await main({ argv: [], env: ENV, fetchImpl: cf.fetchImpl, out: out.log, err: out.log }), 1);
+    assert.match(out.text(), /type "mcp_portal" PUT schema does not list enable_binding_cookie/);
+    assert.match(out.text(), /type "mcp" PUT schema does not list enable_binding_cookie/);
+  });
+
+  it('exits 2 on an API error without printing the token or account id', async () => {
+    const cf = fakeCloudflare(liveApps(), { failList: true });
+    const out = capture();
+    const code = await main({ argv: [], env: ENV, fetchImpl: cf.fetchImpl, out: out.log, err: out.log });
+    assert.equal(code, 2);
+    assert.match(out.text(), /HTTP 403/);
+    assert.ok(!out.text().includes(TOKEN));
+    assert.ok(!out.text().includes(ACCOUNT));
+  });
+
+  it('refuses a malformed account id or whitespace-only credentials without calling the API', async () => {
+    const envs = [
+      { CLOUDFLARE_API_TOKEN: TOKEN, CLOUDFLARE_ACCOUNT_ID: 'not-an-account-id' },
+      { CLOUDFLARE_API_TOKEN: TOKEN, CLOUDFLARE_ACCOUNT_ID: 'A'.repeat(32) },
+      { CLOUDFLARE_API_TOKEN: TOKEN, CLOUDFLARE_ACCOUNT_ID: `${ACCOUNT}\n` },
+      { CLOUDFLARE_API_TOKEN: '   ', CLOUDFLARE_ACCOUNT_ID: ACCOUNT },
+      { CLOUDFLARE_API_TOKEN: TOKEN, CLOUDFLARE_ACCOUNT_ID: ' \t ' },
+    ];
+    for (const env of envs) {
+      let called = false;
+      const out = capture();
+      const code = await main({ argv: [], env, fetchImpl: async () => { called = true; }, out: out.log, err: out.log });
+      assert.equal(code, 2, JSON.stringify(env));
+      assert.equal(called, false, JSON.stringify(env));
+      assert.ok(!out.text().includes(TOKEN));
+    }
   });
 });
 
 describe('main (--apply)', () => {
-  it('writes only enable_binding_cookie, only on enforced drifted apps', async () => {
-    const before = new Map(liveApps().map((a) => [a.id, a]));
+  it('writes only enable_binding_cookie, only on enforced drifted apps, keeping every other field', async () => {
+    // Expected PUT bodies written out from the fixture: read-only fields dropped,
+    // policies as {id, precedence}, everything else as read, cookie set false.
+    const ownerRef = [{ id: 'pol-owner', precedence: 1 }];
+    const expected = {
+      'app-chode': { name: 'Chode', type: 'mcp_portal', domain: 'chode.chitty.cc', enable_binding_cookie: false, session_duration: '24h', policies: ownerRef },
+      'app-agents': {
+        name: 'ChittyAgents',
+        type: 'self_hosted',
+        domain: 'agent.chitty.cc/mcp',
+        self_hosted_domains: ['agent.chitty.cc/mcp'],
+        enable_binding_cookie: false,
+        policies: ownerRef,
+      },
+      'app-imsg': { name: 'imessage', type: 'mcp', enable_binding_cookie: false, policies: ownerRef },
+    };
     const cf = fakeCloudflare();
     const out = capture();
-    const code = await main({ argv: ['--apply'], env: ENV, fetchImpl: cf.fetchImpl, out: out.log, err: out.log });
+    const code = await main({ argv: ['--apply', '--allow-undocumented-types'], env: ENV, fetchImpl: cf.fetchImpl, out: out.log, err: out.log });
     assert.equal(code, 0, out.text());
 
     const writes = cf.writes();
     assert.ok(writes.every((w) => w.method === 'PUT'));
     const written = writes.map((w) => w.path.split('/').pop()).sort();
     assert.deepEqual(written, ['app-agents', 'app-chode', 'app-imsg']);
-
     for (const w of writes) {
       const id = w.path.split('/').pop();
-      const expected = toUpdateBody(before.get(id));
-      expected.enable_binding_cookie = false;
-      assert.deepEqual(w.body, expected, `PUT body for ${id} changes more than the binding cookie`);
-      assert.equal(before.get(id).enable_binding_cookie, true);
+      assert.deepEqual(w.body, expected[id], `PUT body for ${id} changes more than the binding cookie`);
     }
-    // Each write was preceded by a re-read of that app.
-    for (const w of writes) {
-      const i = cf.calls.indexOf(w);
-      assert.equal(cf.calls[i - 1].method, 'GET');
-      assert.equal(cf.calls[i - 1].path, w.path);
+    // Every re-read and policy check happened before the first write.
+    const firstWrite = cf.calls.findIndex((c) => c.method === 'PUT');
+    for (const id of ['app-chode', 'app-agents', 'app-imsg']) {
+      const reread = cf.calls.findIndex((c) => c.method === 'GET' && c.path.endsWith(`/apps/${id}`));
+      assert.ok(reread >= 0 && reread < firstWrite, `${id} re-read before the first write`);
     }
+  });
+
+  it('refuses app types mcp and mcp_portal without --allow-undocumented-types, writing nothing', async () => {
+    const cf = fakeCloudflare();
+    const out = capture();
+    const code = await main({ argv: ['--apply'], env: ENV, fetchImpl: cf.fetchImpl, out: out.log, err: out.log });
+    assert.equal(code, 2);
+    assert.equal(cf.writes().length, 0, 'the self_hosted app is not written either');
+    assert.match(out.text(), /\[chode\] app "Chode": type "mcp_portal"/);
+    assert.match(out.text(), /\[imessage\] app "imessage": type "mcp"/);
+    assert.match(out.text(), /Nothing was written/);
+  });
+
+  it('applies to a self_hosted app without the flag', async () => {
+    const apps = liveApps().map((a) => (a.type === 'self_hosted' ? a : { ...a, enable_binding_cookie: false }));
+    const cf = fakeCloudflare(apps);
+    const out = capture();
+    const code = await main({ argv: ['--apply'], env: ENV, fetchImpl: cf.fetchImpl, out: out.log, err: out.log });
+    assert.equal(code, 0, out.text());
+    assert.deepEqual(cf.writes().map((w) => w.path.split('/').pop()), ['app-agents']);
+  });
+
+  it('refuses before any write when a drifted app has an app-scoped policy', async () => {
+    const apps = liveApps();
+    const agents = apps.find((a) => a.id === 'app-agents');
+    agents.policies = [...agents.policies, { id: 'pol-legacy', name: 'Legacy', decision: 'allow', include: [], precedence: 2, reusable: false }];
+    const cf = fakeCloudflare(apps);
+    const out = capture();
+    const code = await main({ argv: ['--apply', '--allow-undocumented-types'], env: ENV, fetchImpl: cf.fetchImpl, out: out.log, err: out.log });
+    assert.equal(code, 2);
+    assert.equal(cf.writes().length, 0, 'chode precedes chittyagents in the config and is not written either');
+    assert.match(out.text(), /\[chittyagents\] app "ChittyAgents": attached policy not reusable \(app-scoped\): pol-legacy/);
+    assert.match(out.text(), /Nothing was written/);
+  });
+
+  it('reads the policies endpoint when the app does not say, and refuses when reusability is unknown', async () => {
+    const strip = (apps) =>
+      apps.map((a) => (a.id === 'app-imsg' ? { ...a, policies: a.policies.map(({ reusable, ...p }) => p) } : a));
+    // Endpoint says reusable: allowed.
+    let cf = fakeCloudflare(strip(liveApps()), { appPolicies: { 'app-imsg': [{ id: 'pol-owner', reusable: true }] } });
+    let out = capture();
+    assert.equal(await main({ argv: ['--apply', '--allow-undocumented-types'], env: ENV, fetchImpl: cf.fetchImpl, out: out.log, err: out.log }), 0, out.text());
+    assert.ok(cf.calls.some((c) => c.method === 'GET' && c.path.endsWith('/apps/app-imsg/policies')));
+    // Endpoint does not say either: refused, nothing written.
+    cf = fakeCloudflare(strip(liveApps()));
+    out = capture();
+    assert.equal(await main({ argv: ['--apply', '--allow-undocumented-types'], env: ENV, fetchImpl: cf.fetchImpl, out: out.log, err: out.log }), 2);
+    assert.equal(cf.writes().length, 0);
+    assert.match(out.text(), /\[imessage\] app "imessage": reusability of attached policies could not be determined/);
+    // Endpoint lists an app-scoped policy the app array did not carry: refused.
+    cf = fakeCloudflare(strip(liveApps()), { appPolicies: { 'app-imsg': [{ id: 'pol-owner', reusable: true }, { id: 'pol-x', reusable: false }] } });
+    out = capture();
+    assert.equal(await main({ argv: ['--apply', '--allow-undocumented-types'], env: ENV, fetchImpl: cf.fetchImpl, out: out.log, err: out.log }), 2);
+    assert.equal(cf.writes().length, 0);
+    assert.match(out.text(), /not reusable \(app-scoped\): pol-x/);
+  });
+
+  it('refuses --apply when an enforced value is unknown, writing nothing', async () => {
+    const apps = liveApps();
+    delete apps.find((a) => a.id === 'app-agents').enable_binding_cookie;
+    const cf = fakeCloudflare(apps);
+    const out = capture();
+    const code = await main({ argv: ['--apply', '--allow-undocumented-types'], env: ENV, fetchImpl: cf.fetchImpl, out: out.log, err: out.log });
+    assert.equal(code, 2);
+    assert.equal(cf.writes().length, 0);
+    assert.match(out.text(), /live value unknown for \[chittyagents\]/);
+  });
+
+  it('exits 2 naming the app and fields, not values, when the PUT response differs from the re-read', async () => {
+    const cf = fakeCloudflare(liveApps(), {
+      onPut: (id, stored) => {
+        if (id === 'app-chode') {
+          stored.session_duration = '1h';
+          stored.policies = [];
+        }
+      },
+    });
+    const out = capture();
+    const code = await main({ argv: ['--apply', '--allow-undocumented-types'], env: ENV, fetchImpl: cf.fetchImpl, out: out.log, err: out.log });
+    assert.equal(code, 2);
+    assert.match(out.text(), /\[chode\] app "Chode": PUT response differs from the pre-write read on: policies, session_duration/);
+    assert.match(out.text(), /Written before the failure: chode/);
+    assert.ok(!out.text().includes('24h') && !out.text().includes('1h'), 'no field values printed');
+    assert.equal(cf.writes().length, 1, 'stops after the first mismatch');
+  });
+
+  it('on a failure partway through, reports the items already written', async () => {
+    const cf = fakeCloudflare(liveApps(), { failPut: new Set(['app-agents']) });
+    const out = capture();
+    const code = await main({ argv: ['--apply', '--allow-undocumented-types'], env: ENV, fetchImpl: cf.fetchImpl, out: out.log, err: out.log });
+    assert.equal(code, 2);
+    assert.match(out.text(), /Written before the failure: chode$/m);
+    assert.match(out.text(), /\[chittyagents\] may or may not have been written/);
+    assert.deepEqual(cf.writes().map((w) => w.path.split('/').pop()), ['app-chode', 'app-agents']);
+    assert.equal(cf.store.get('app-imsg').enable_binding_cookie, true);
   });
 
   it('never writes a proposed app', async () => {
     const cf = fakeCloudflare();
-    await main({ argv: ['--apply'], env: ENV, fetchImpl: cf.fetchImpl, out: () => {}, err: () => {} });
+    await main({ argv: ['--apply', '--allow-undocumented-types'], env: ENV, fetchImpl: cf.fetchImpl, out: () => {}, err: () => {} });
     const proposedIds = ['app-amarket', 'app-market', 'app-ident', 'app-vm', 'app-secrets'];
     assert.ok(cf.writes().every((w) => !proposedIds.includes(w.path.split('/').pop())));
     for (const id of proposedIds) assert.deepEqual(cf.store.get(id), liveApps().find((a) => a.id === id));

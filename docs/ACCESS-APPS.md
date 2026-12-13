@@ -42,12 +42,53 @@ node scripts/access-reconcile.mjs           # dry run: plan + proposed report
 node scripts/access-reconcile.mjs --apply   # write enforced drift only
 ```
 
-Exit codes: `0` in sync or applied, `1` enforced drift in a dry run (usable as a
-CI gate), `2` refused or failed (invalid config, missing credentials,
-unresolved match, API error).
+`--apply` has not been run against the live Cloudflare API. It has been tested
+only against a fake of the API in `test/access-reconcile.test.js`.
 
-On `--apply` the tool re-reads each drifted app, checks it still matches, and
-sends it back with only `enable_binding_cookie` changed. Read-only fields are
-dropped and attached policies are kept by `{id, precedence}` reference.
+Exit codes: `0` in sync or applied, `1` enforced drift or an unknown value in a
+dry run (usable as a CI gate), `2` refused or failed (see below, plus invalid
+config, missing or malformed credentials, unresolved match, API error).
+`CLOUDFLARE_ACCOUNT_ID` must be 32 lowercase hex characters; a whitespace-only
+token or account id counts as missing. In both cases the tool makes no request.
+
+A live app that does not return `enable_binding_cookie` is reported as
+`UNKNOWN`, never as in sync. A dry run exits `1`; `--apply` refuses with `2`.
+
+## What `--apply` writes, and when it refuses
+
+The only write is `PUT /accounts/{id}/access/apps/{app_id}`, treated as a full
+replace: the tool re-reads the app and sends it back with read-only fields
+dropped and only `enable_binding_cookie` changed.
+
+Before the first write, the tool checks every drifted app. If any check fails
+for any app, it exits `2`, names the app and the reason, and writes nothing for
+any item:
+
+- **App-scoped policies.** A policy item `{id, precedence}` in the body links a
+  reusable policy. App-scoped (legacy, `reusable: false`) policies are a
+  different variant, and Cloudflare deletes a legacy policy that is removed from
+  the application. So every policy attached to the app must be reusable. The
+  tool uses the re-read app's `policies` array when each entry carries
+  `reusable`, and otherwise reads `GET .../access/apps/{app_id}/policies`. If any
+  policy is not reusable, or its reusability cannot be determined, the app is
+  refused.
+- **Undocumented app types.** The PUT schemas for app types `mcp` and
+  `mcp_portal` do not list `enable_binding_cookie`; only `self_hosted` does. How
+  those types handle the field is undocumented. `--apply` refuses them unless
+  `--allow-undocumented-types` is given. Test that flag on one app first (for
+  example a config with a single enforced item) before running it on the rest.
+  A dry run still reports these apps, with a note.
+- **Changed or unknown on re-read.** The app no longer matches its item, or the
+  re-read does not return `enable_binding_cookie`.
+
+After each PUT, the tool compares the response with the pre-write read on policy
+ids and precedence, `domain`, `self_hosted_domains`, `destinations`,
+`session_duration`, `allowed_idps`, `cors_headers`, `type` and `name`, and checks
+that `enable_binding_cookie` came back `false`. Any difference stops the run with
+exit `2` and names the app and the fields (field names only, no values).
+
+On any failure after the first write, the tool prints which items were already
+written. If a PUT request itself failed, it also says that item may or may not
+have been written; run a dry run to see the live state.
 
 Tests: `node --test test/access-reconcile.test.js` (also part of `npm test`).
