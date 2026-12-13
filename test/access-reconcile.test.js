@@ -458,6 +458,18 @@ describe('main (--apply)', () => {
       assert.match(out.text(), /Nothing was written/);
     });
 
+    it('refuses a policy flagged reusable elsewhere that the account list marks reusable: false', async () => {
+      const cf = fakeCloudflare(unflagged(), {
+        appPolicies: { 'app-imsg': [{ id: 'pol-owner', name: 'Human · Owner' }, { id: 'pol-flagged', reusable: true }] },
+        accountPolicies: [{ id: 'pol-owner', reusable: true }, { id: 'pol-flagged', reusable: false }],
+      });
+      const out = capture();
+      const code = await main({ argv: ['--apply', '--allow-undocumented-types'], env: ENV, fetchImpl: cf.fetchImpl, out: out.log, err: out.log });
+      assert.equal(code, 2);
+      assert.equal(cf.writes().length, 0);
+      assert.match(out.text(), /\[imessage\] app "imessage": attached policy not reusable \(app-scoped\): pol-flagged/);
+    });
+
     it('refuses when the account policy list cannot be read, writing nothing', async () => {
       const cf = fakeCloudflare(unflagged(), { appPolicies, accountPolicies: [{ id: 'pol-owner', reusable: true }], failAccountPolicies: true });
       const out = capture();

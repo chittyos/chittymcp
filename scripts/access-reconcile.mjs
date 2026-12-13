@@ -376,10 +376,17 @@ function policyId(p) {
  */
 export async function listReusablePolicyIds(client) {
   const ids = new Set();
+  // Ids the account list explicitly marks reusable: false. Kept so a conflicting
+  // reusable: true elsewhere cannot outvote them (fail closed).
+  ids.notReusable = new Set();
   for (let page = 1; page <= MAX_PAGES; page++) {
     const json = await client.request('GET', `/access/policies?page=${page}&per_page=${PER_PAGE}`);
     if (!Array.isArray(json.result)) throw new Error('GET /access/policies returned no list');
-    for (const p of json.result) if (typeof p?.id === 'string' && p.id && p.reusable !== false) ids.add(p.id);
+    for (const p of json.result) {
+      if (typeof p?.id !== 'string' || !p.id) continue;
+      if (p.reusable === false) ids.notReusable.add(p.id);
+      else ids.add(p.id);
+    }
     const totalPages = json.result_info?.total_pages;
     if (typeof totalPages === 'number') {
       if (page >= totalPages) return ids;
@@ -430,6 +437,9 @@ export async function nonReusableReason(client, app, accountReusableIds = () => 
     } catch (e) {
       return `reusability of attached policies could not be determined (account policy list unreadable: ${e.message}): ${undetermined.join(', ')}`;
     }
+    const notReusable = known.notReusable instanceof Set ? known.notReusable : new Set();
+    const conflicting = [...seen.keys()].filter((id) => notReusable.has(id));
+    if (conflicting.length) return `attached policy not reusable (app-scoped): ${conflicting.join(', ')}`;
     undetermined = undetermined.filter((id) => !known.has(id));
   }
   if (missingId) undetermined.push('(no id)');
