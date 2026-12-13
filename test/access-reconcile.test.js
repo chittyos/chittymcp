@@ -61,11 +61,19 @@ function liveApps() {
  * the stored app with the body (plus id), as the real endpoint is treated.
  * Options: perPage; appPolicies (app id -> GET .../policies result, default the
  * app's own policies); onPut(id, stored) to alter the stored/returned app;
- * failPut (set of app ids whose PUT returns 500); failList (list returns 403).
+ * failPut (set of app ids whose PUT returns 500); failList (list returns 403);
+ * accountPolicies (GET /access/policies result, default empty);
+ * failAccountPolicies (that list returns 403); beforeGet(id, n, stored) runs
+ * before the nth GET of one app; storeThenFailPut (set of app ids whose PUT
+ * stores the update, then returns 500).
  */
-function fakeCloudflare(apps = liveApps(), { perPage, appPolicies = {}, onPut, failPut = new Set(), failList = false } = {}) {
+function fakeCloudflare(
+  apps = liveApps(),
+  { perPage, appPolicies = {}, onPut, failPut = new Set(), failList = false, accountPolicies = [], failAccountPolicies = false, beforeGet, storeThenFailPut = new Set() } = {},
+) {
   const store = new Map(apps.map((a) => [a.id, structuredClone(a)]));
   const calls = [];
+  const gets = new Map();
   const ok = (result, extra = {}) => ({ ok: true, status: 200, json: async () => ({ success: true, errors: [], result, ...extra }) });
   const fail = (status, message) => ({ ok: false, status, json: async () => ({ success: false, errors: [{ code: status, message }] }) });
   const fetchImpl = async (url, init = {}) => {
@@ -73,6 +81,13 @@ function fakeCloudflare(apps = liveApps(), { perPage, appPolicies = {}, onPut, f
     const u = new URL(url);
     calls.push({ method, path: u.pathname, search: u.search, headers: init.headers, body: init.body ? JSON.parse(init.body) : undefined });
     assert.equal(init.headers.Authorization, `Bearer ${TOKEN}`);
+    if (u.pathname === `/client/v4/accounts/${ACCOUNT}/access/policies` && method === 'GET') {
+      if (failAccountPolicies) return fail(403, 'Authentication error');
+      const page = Number(u.searchParams.get('page'));
+      const size = perPage || Number(u.searchParams.get('per_page'));
+      const total_pages = Math.max(1, Math.ceil(accountPolicies.length / size));
+      return ok(structuredClone(accountPolicies.slice((page - 1) * size, page * size)), { result_info: { page, per_page: size, total_pages } });
+    }
     const prefix = `/client/v4/accounts/${ACCOUNT}/access/apps`;
     assert.ok(u.pathname.startsWith(prefix), `unexpected path ${u.pathname}`);
     const rest = u.pathname.slice(prefix.length);
@@ -90,12 +105,18 @@ function fakeCloudflare(apps = liveApps(), { perPage, appPolicies = {}, onPut, f
       return ok(structuredClone(appPolicies[pid] ?? store.get(pid).policies ?? []), { result_info: { page: 1, total_pages: 1 } });
     }
     const id = rest.replace(/^\//, '');
-    if (method === 'GET' && store.has(id)) return ok(structuredClone(store.get(id)));
+    if (method === 'GET' && store.has(id)) {
+      const n = (gets.get(id) || 0) + 1;
+      gets.set(id, n);
+      if (beforeGet) beforeGet(id, n, store.get(id));
+      return ok(structuredClone(store.get(id)));
+    }
     if (method === 'PUT' && store.has(id)) {
       if (failPut.has(id)) return fail(500, 'internal error');
       const next = { ...JSON.parse(init.body), id };
       if (onPut) onPut(id, next);
       store.set(id, next);
+      if (storeThenFailPut.has(id)) return fail(500, 'internal error');
       return ok(structuredClone(next));
     }
     return { ok: false, status: 404, json: async () => ({ success: false, errors: [{ code: 404, message: 'not found' }] }) };
@@ -152,6 +173,16 @@ describe('config', () => {
     let errors;
     assert.doesNotThrow(() => { errors = validatePolicy(policy); });
     assert.ok(errors.some((e) => /observe must be an array/.test(e)));
+  });
+
+  it('reports a non-string id without throwing, labelling the item by index', () => {
+    const policy = loadPolicy();
+    policy.enforced[0].id = { toString: null };
+    policy.proposed[0].id = { toString: null };
+    let errors;
+    assert.doesNotThrow(() => { errors = validatePolicy(policy); });
+    assert.ok(errors.includes('enforced[0]: id is required'), errors.join('\n'));
+    assert.ok(errors.includes('proposed[0]: id is required'), errors.join('\n'));
   });
 
   it('rejects settings on a proposed item', () => {
@@ -284,6 +315,28 @@ describe('main (dry run)', () => {
       assert.ok(!out.text().includes(TOKEN));
     }
   });
+
+  it('refuses a token that is not a valid header value, without calling the API or printing it', async () => {
+    for (const token of ['tokpartone\ntokparttwo', 'tokpartone\r\ntokparttwo', 'tokpartone tokparttwo', 'tokpartone\u00e9tokparttwo']) {
+      let called = false;
+      const out = capture();
+      const code = await main({ argv: [], env: { CLOUDFLARE_API_TOKEN: token, CLOUDFLARE_ACCOUNT_ID: ACCOUNT }, fetchImpl: async () => { called = true; }, out: out.log, err: out.log });
+      assert.equal(code, 2, JSON.stringify(token));
+      assert.equal(called, false, JSON.stringify(token));
+      assert.ok(!out.text().includes('tokpartone') && !out.text().includes('tokparttwo'), out.text());
+    }
+  });
+
+  it('never prints a transport error message, which may carry the token', async () => {
+    const out = capture();
+    const fetchImpl = async (url, init) => {
+      throw new TypeError(`Invalid header value: ${init.headers.Authorization}`);
+    };
+    const code = await main({ argv: [], env: ENV, fetchImpl, out: out.log, err: out.log });
+    assert.equal(code, 2);
+    assert.ok(!out.text().includes(TOKEN), out.text());
+    assert.match(out.text(), /GET \/access\/apps request failed/);
+  });
 });
 
 describe('main (--apply)', () => {
@@ -377,6 +430,105 @@ describe('main (--apply)', () => {
     assert.equal(await main({ argv: ['--apply', '--allow-undocumented-types'], env: ENV, fetchImpl: cf.fetchImpl, out: out.log, err: out.log }), 2);
     assert.equal(cf.writes().length, 0);
     assert.match(out.text(), /not reusable \(app-scoped\): pol-x/);
+  });
+
+  describe('reusability from the account reusable policy list', () => {
+    // imessage's attached policy carries no reusable flag, in the app or on its policies endpoint.
+    const unflagged = () =>
+      liveApps().map((a) => (a.id === 'app-imsg' ? { ...a, policies: a.policies.map(({ reusable, ...p }) => p) } : a));
+    const appPolicies = { 'app-imsg': [{ id: 'pol-owner', name: 'Human · Owner' }] };
+
+    it('treats a policy listed in GET /access/policies as reusable, following pagination', async () => {
+      const cf = fakeCloudflare(unflagged(), { perPage: 1, appPolicies, accountPolicies: [{ id: 'pol-other', reusable: true }, { id: 'pol-owner', reusable: true }] });
+      const out = capture();
+      const code = await main({ argv: ['--apply', '--allow-undocumented-types'], env: ENV, fetchImpl: cf.fetchImpl, out: out.log, err: out.log });
+      assert.equal(code, 0, out.text());
+      assert.ok(cf.writes().some((w) => w.path.endsWith('/apps/app-imsg')));
+      const listReads = cf.calls.filter((c) => c.method === 'GET' && c.path.endsWith('/access/policies'));
+      assert.deepEqual(listReads.map((c) => new URLSearchParams(c.search).get('page')), ['1', '2']);
+    });
+
+    it('refuses a policy that is neither flagged nor listed, writing nothing', async () => {
+      const cf = fakeCloudflare(unflagged(), { appPolicies, accountPolicies: [{ id: 'pol-other', reusable: true }] });
+      const out = capture();
+      const code = await main({ argv: ['--apply', '--allow-undocumented-types'], env: ENV, fetchImpl: cf.fetchImpl, out: out.log, err: out.log });
+      assert.equal(code, 2);
+      assert.equal(cf.writes().length, 0);
+      assert.match(out.text(), /\[imessage\] app "imessage": reusability of attached policies could not be determined: pol-owner/);
+      assert.match(out.text(), /Nothing was written/);
+    });
+
+    it('refuses when the account policy list cannot be read, writing nothing', async () => {
+      const cf = fakeCloudflare(unflagged(), { appPolicies, accountPolicies: [{ id: 'pol-owner', reusable: true }], failAccountPolicies: true });
+      const out = capture();
+      const code = await main({ argv: ['--apply', '--allow-undocumented-types'], env: ENV, fetchImpl: cf.fetchImpl, out: out.log, err: out.log });
+      assert.equal(code, 2);
+      assert.equal(cf.writes().length, 0);
+      assert.match(out.text(), /\[imessage\] app "imessage": reusability of attached policies could not be determined \(account policy list unreadable/);
+      assert.match(out.text(), /Nothing was written/);
+    });
+  });
+
+  it('skips the type and policy checks for an app already in sync on re-read', async () => {
+    const cf = fakeCloudflare();
+    const client = createClient({ token: TOKEN, accountId: ACCOUNT, fetchImpl: cf.fetchImpl });
+    const plan = buildPlan(loadPolicy(), await listApps(client));
+    // Chode (mcp_portal, with an app-scoped policy) and imessage (mcp) reach the target before apply.
+    const chode = cf.store.get('app-chode');
+    chode.enable_binding_cookie = false;
+    chode.policies = [...chode.policies, { id: 'pol-legacy', reusable: false }];
+    cf.store.get('app-imsg').enable_binding_cookie = false;
+    const results = await applyPlan(client, plan);
+    assert.deepEqual(results, [
+      { id: 'chode', written: false },
+      { id: 'chittyagents', written: true },
+      { id: 'imessage', written: false },
+    ]);
+    assert.deepEqual(cf.writes().map((w) => w.path.split('/').pop()), ['app-agents']);
+  });
+
+  it('refuses an app whose other fields changed between preflight and its PUT, and stops', async () => {
+    const cf = fakeCloudflare(liveApps(), {
+      beforeGet: (id, n, stored) => {
+        if (id === 'app-agents' && n === 2) stored.session_duration = '1h';
+      },
+    });
+    const out = capture();
+    const code = await main({ argv: ['--apply', '--allow-undocumented-types'], env: ENV, fetchImpl: cf.fetchImpl, out: out.log, err: out.log });
+    assert.equal(code, 2);
+    assert.match(out.text(), /\[chittyagents\] app "ChittyAgents": app changed between the pre-write read and the write on: session_duration; not written/);
+    assert.match(out.text(), /Written before the failure: chode$/m);
+    assert.deepEqual(cf.writes().map((w) => w.path.split('/').pop()), ['app-chode']);
+    assert.equal(cf.store.get('app-agents').session_duration, '1h');
+  });
+
+  it('compares allowed_idps without regard to order, but fails on an added or removed provider', async () => {
+    const apps = () => liveApps().map((a) => (a.id === 'app-chode' ? { ...a, allowed_idps: ['idp-a', 'idp-b'] } : a));
+    const run = async (onPut) => {
+      const cf = fakeCloudflare(apps(), { onPut: (id, stored) => id === 'app-chode' && onPut(stored) });
+      const out = capture();
+      const code = await main({ argv: ['--apply', '--allow-undocumented-types'], env: ENV, fetchImpl: cf.fetchImpl, out: out.log, err: out.log });
+      return { code, text: out.text() };
+    };
+    const reordered = await run((s) => { s.allowed_idps = ['idp-b', 'idp-a']; });
+    assert.equal(reordered.code, 0, reordered.text);
+    for (const idps of [['idp-a', 'idp-b', 'idp-c'], ['idp-b']]) {
+      const r = await run((s) => { s.allowed_idps = idps; });
+      assert.equal(r.code, 2);
+      assert.match(r.text, /\[chode\] app "Chode": PUT response differs from the pre-write read on: allowed_idps/);
+    }
+  });
+
+  it('says no writes were confirmed when a PUT that stored its update then failed', async () => {
+    const cf = fakeCloudflare(liveApps(), { storeThenFailPut: new Set(['app-chode']) });
+    const out = capture();
+    const code = await main({ argv: ['--apply', '--allow-undocumented-types'], env: ENV, fetchImpl: cf.fetchImpl, out: out.log, err: out.log });
+    assert.equal(code, 2);
+    assert.equal(cf.store.get('app-chode').enable_binding_cookie, false, 'the store did change');
+    assert.match(out.text(), /\[chode\] may or may not have been written/);
+    assert.match(out.text(), /No writes were confirmed\./);
+    assert.doesNotMatch(out.text(), /Nothing was written/);
+    assert.equal(cf.writes().length, 1, 'no later PUT runs');
   });
 
   it('refuses --apply when an enforced value is unknown, writing nothing', async () => {
