@@ -78,6 +78,9 @@ EOF
 fi
 
 # Step 2: Create Access Application (MCP Portal)
+# Intended live settings (including enable_binding_cookie: false on MCP apps,
+# canon R7) are declared in access/apps.policy.json and reconciled with
+# scripts/access-reconcile.mjs; see docs/ACCESS-APPS.md.
 echo -e "${YELLOW}Step 2: Creating Access application...${NC}"
 
 ACCESS_APP_RESPONSE=$(curl -s -X POST \

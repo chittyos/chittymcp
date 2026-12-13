@@ -50,6 +50,7 @@ is also stale — the live pattern is the table above.)
 | `docs/ONBOARDING.md`          | Step-by-step add-to-aggregator procedure    |
 | `docs/agent-registry-triage.json` | Live triage of which services are deployed |
 | `wrangler.jsonc`              | Live service-binding list                   |
+| `access/apps.policy.json`     | Intended CF Access app settings; plan/apply via `scripts/access-reconcile.mjs` (`docs/ACCESS-APPS.md`) |
 | `src/worker/index.ts`         | The aggregator itself (353 LOC, data-driven)|
 
 ## Legacy directories (DO NOT TOUCH unless migrating)
