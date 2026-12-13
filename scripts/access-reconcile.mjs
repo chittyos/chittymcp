@@ -109,7 +109,7 @@ export function validatePolicy(policy) {
   };
 
   if (!Array.isArray(policy.enforced)) errors.push('enforced must be an array');
-  for (const [i, item] of (policy.enforced || []).entries()) {
+  for (const [i, item] of (Array.isArray(policy.enforced) ? policy.enforced : []).entries()) {
     const where = `enforced[${i}]${item?.id ? ` (${item.id})` : ''}`;
     seenId(where, item?.id);
     validateMatch(where, item?.match, errors);
@@ -126,7 +126,7 @@ export function validatePolicy(policy) {
   }
 
   if (!Array.isArray(policy.proposed)) errors.push('proposed must be an array');
-  for (const [i, item] of (policy.proposed || []).entries()) {
+  for (const [i, item] of (Array.isArray(policy.proposed) ? policy.proposed : []).entries()) {
     const where = `proposed[${i}]${item?.id ? ` (${item.id})` : ''}`;
     seenId(where, item?.id);
     validateMatch(where, item?.match, errors);
@@ -136,7 +136,7 @@ export function validatePolicy(policy) {
     }
     if (!/\bR7\b/.test(item?.rationale || '')) errors.push(`${where}: rationale must cite R7`);
     if (!Array.isArray(item?.observe)) errors.push(`${where}: observe must be an array`);
-    for (const [j, rule] of (item?.observe || []).entries()) {
+    for (const [j, rule] of (Array.isArray(item?.observe) ? item.observe : []).entries()) {
       for (const k of Object.keys(rule || {})) {
         if (!OBSERVE_KEYS.includes(k)) errors.push(`${where}: observe[${j}] unknown key "${k}"`);
       }

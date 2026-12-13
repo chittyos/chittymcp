@@ -139,6 +139,21 @@ describe('config', () => {
     assert.ok(validatePolicy(policy).some((e) => /one of options/.test(e)));
   });
 
+  it('reports non-array enforced, proposed and observe values as errors instead of throwing', () => {
+    for (const key of ['enforced', 'proposed']) {
+      const policy = loadPolicy();
+      policy[key] = {};
+      let errors;
+      assert.doesNotThrow(() => { errors = validatePolicy(policy); });
+      assert.ok(errors.some((e) => new RegExp(`${key} must be an array`).test(e)));
+    }
+    const policy = loadPolicy();
+    policy.proposed[0].observe = {};
+    let errors;
+    assert.doesNotThrow(() => { errors = validatePolicy(policy); });
+    assert.ok(errors.some((e) => /observe must be an array/.test(e)));
+  });
+
   it('rejects settings on a proposed item', () => {
     const policy = loadPolicy();
     policy.proposed[0].settings = { enable_binding_cookie: false };
