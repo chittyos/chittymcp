@@ -535,25 +535,9 @@ class ChittyMCPServer {
         ],
       };
     } catch (error) {
-      // Fallback for demo purposes (not §36 compliant in production)
-      if (this.config.environment === "development") {
-        const timestamp = new Date()
-          .toISOString()
-          .replace(/[:\-T]/g, "")
-          .slice(0, 14);
-        const random = crypto.randomBytes(4).toString("hex").toUpperCase();
-        const chittyId = `${prefix}-${timestamp}-${random}`;
-
-        return {
-          content: [
-            {
-              type: "text",
-              text: `Generated ChittyID (dev mode): ${chittyId}`,
-            },
-          ],
-        };
-      }
-
+      // Fail closed in all environments: local ID generation is prohibited.
+      // ChittyIDs come only from the canonical ChittyID service at id.chitty.cc
+      // (shutdown directive, 2026-12-14).
       throw new McpError(
         ErrorCode.InternalError,
         `ChittyID service error: ${error.message}`,
